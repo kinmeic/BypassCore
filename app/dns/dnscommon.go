@@ -86,7 +86,7 @@ func genEDNS0Options(clientIP net.IP, padding int) *dnsmessage.Resource {
 		if v4 := clientIP.To4(); v4 != nil {
 			const (
 				family  uint16 = 1
-				netmask        = 24
+				netmask int    = 24
 			)
 			b := make([]byte, 4)
 			binary.BigEndian.PutUint16(b[0:], family)
@@ -103,7 +103,7 @@ func genEDNS0Options(clientIP net.IP, padding int) *dnsmessage.Resource {
 		} else if v6 := clientIP.To16(); v6 != nil {
 			const (
 				family  uint16 = 2
-				netmask        = 96
+				netmask int    = 96
 			)
 			b := make([]byte, 4)
 			binary.BigEndian.PutUint16(b[0:], family)
