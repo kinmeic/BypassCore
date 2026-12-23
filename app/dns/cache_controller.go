@@ -274,8 +274,14 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 		c.pub.Publish(req.domain+"6", rep)
 	}
 
-	if c.disableCache {
-		errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
+	// Only positive address answers belong in this cache. parseResponseForRequest
+	// assigns a fallback TTL to responses without address records, but that TTL
+	// is not a valid negative-cache lifetime; caching SERVFAIL/NXDOMAIN or NODATA
+	// here can pin a transient failure for minutes after the upstream recovers.
+	if c.disableCache || rep.RCode != dnsmessage.RCodeSuccess || len(rep.IP) == 0 {
+		if c.disableCache {
+			errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
+		}
 		return
 	}
 

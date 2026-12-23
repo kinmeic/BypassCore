@@ -63,6 +63,44 @@ func TestFetchCancellationIsPerWaiter(t *testing.T) {
 	}
 }
 
+func TestCacheDoesNotStoreNonPositiveDNSAnswers(t *testing.T) {
+	tests := []struct {
+		name  string
+		rcode dnsmessage.RCode
+		ips   []bcnet.IP
+	}{
+		{name: "SERVFAIL", rcode: dnsmessage.RCodeServerFailure},
+		{name: "NXDOMAIN", rcode: dnsmessage.RCodeNameError},
+		{name: "NODATA", rcode: dnsmessage.RCodeSuccess},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cache := NewCacheController("test", false, false, 0)
+			defer cache.Close()
+			domain := test.name + ".example.test."
+			subscriber := cache.pub.Subscribe(domain + "4")
+			defer subscriber.Close()
+
+			record := &IPRecord{
+				RCode: test.rcode, IP: test.ips, Expire: time.Now().Add(time.Minute),
+			}
+			cache.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: domain, start: time.Now()}, record)
+
+			select {
+			case message := <-subscriber.Wait():
+				if message != record {
+					t.Fatalf("published record=%v, want %v", message, record)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("current lookup did not receive the upstream response")
+			}
+			if cached := cache.findRecords(domain); cached != nil {
+				t.Fatalf("non-positive response was cached: %#v", cached)
+			}
+		})
+	}
+}
+
 func TestFindRecordsReturnsSnapshot(t *testing.T) {
 	cache := NewCacheController("test", false, false, 0)
 	defer cache.Close()
