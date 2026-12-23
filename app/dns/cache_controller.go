@@ -14,7 +14,6 @@ import (
 	dns_feature "github.com/eugene/bypasscore/features/dns"
 
 	"golang.org/x/net/dns/dnsmessage"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -37,7 +36,8 @@ type CacheController struct {
 	pub           *pubsub.Service
 	cacheCleanup  *task.Periodic
 	highWatermark int
-	requestGroup  singleflight.Group
+	inflightMu    sync.Mutex
+	inflight      map[string]*inflightCall
 	closeOnce     sync.Once
 	closeErr      error
 	closed        bool
@@ -274,14 +274,19 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 		c.pub.Publish(req.domain+"6", rep)
 	}
 
-	// Only positive address answers belong in this cache. parseResponseForRequest
-	// assigns a fallback TTL to responses without address records, but that TTL
-	// is not a valid negative-cache lifetime; caching SERVFAIL/NXDOMAIN or NODATA
-	// here can pin a transient failure for minutes after the upstream recovers.
-	if c.disableCache || rep.RCode != dnsmessage.RCodeSuccess || len(rep.IP) == 0 {
-		if c.disableCache {
-			errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
-		}
+	if c.disableCache {
+		errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
+		return
+	}
+	// Never cache transient or protocol errors (SERVFAIL, REFUSED, FORMERR,
+	// BADVERS, etc.), and never let them overwrite existing cached entries.
+	if rep.RCode != dnsmessage.RCodeSuccess && rep.RCode != dnsmessage.RCodeNameError {
+		return
+	}
+	// An authoritative negative answer marked NoCache (e.g. SOA TTL=0) must
+	// not be cached, but it should still evict any stale entry for that family.
+	if rep.NoCache {
+		c.evictFamily(req.domain, req.reqType)
 		return
 	}
 
@@ -340,6 +345,32 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
+}
+
+func (c *CacheController) evictFamily(domain string, reqType dnsmessage.Type) {
+	c.Lock()
+	defer c.Unlock()
+	if c.closed {
+		return
+	}
+	oldRec := c.ips[domain]
+	if oldRec == nil {
+		return
+	}
+	newRec := &record{}
+	switch reqType {
+	case dnsmessage.TypeA:
+		newRec.AAAA = oldRec.AAAA
+	case dnsmessage.TypeAAAA:
+		newRec.A = oldRec.A
+	default:
+		return
+	}
+	if newRec.A == nil && newRec.AAAA == nil {
+		delete(c.ips, domain)
+		return
+	}
+	c.ips[domain] = newRec
 }
 
 func (c *CacheController) findRecords(domain string) *record {

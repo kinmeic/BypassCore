@@ -306,3 +306,100 @@ func TestWriterRequiresSuccessfulProbeForReadiness(t *testing.T) {
 		t.Fatalf("successful full probe did not restore readiness: %#v", status)
 	}
 }
+
+func TestWriterUsesResultTimestampAndSkipsExpired(t *testing.T) {
+	backend := new(fakeBackend)
+	writer, err := newWithBackend(&Config{
+		QueueSize: 4, BatchSize: 1, FlushIntervalMs: 1,
+		Policies: []Policy{{ServerTags: []string{"direct"}, IPv4Set: "inet@bypass@direct4"}},
+	}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.Probe(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Already expired result must be dropped before writing.
+	writer.Emit(appdns.Result{
+		ServerTag: "direct", TTL: 60, At: time.Now().Add(-70 * time.Second),
+		IPs: []bcnet.IP{bcnet.IP(net.ParseIP("192.0.2.10").To4())},
+	})
+	// Result produced 20s ago with TTL=60s should be written with ~40s timeout.
+	writer.Emit(appdns.Result{
+		ServerTag: "direct", TTL: 60, At: time.Now().Add(-20 * time.Second),
+		IPs: []bcnet.IP{bcnet.IP(net.ParseIP("192.0.2.11").To4())},
+	})
+
+	deadline := time.Now().Add(time.Second)
+	for writer.Status().Applied != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	backend.mu.Lock()
+	writes := append([]update(nil), backend.updates...)
+	backend.mu.Unlock()
+	if len(writes) != 1 || net.IP(writes[0].key).String() != "192.0.2.11" {
+		t.Fatalf("unexpected writes: %#v", writes)
+	}
+	if writes[0].timeout < 38*time.Second || writes[0].timeout > 41*time.Second {
+		t.Fatalf("timeout=%v, want ~40s remaining from Result.At", writes[0].timeout)
+	}
+}
+
+func TestWriterRefreshesElementWhenNewResultExtendsExpiry(t *testing.T) {
+	backend := new(fakeBackend)
+	writer, err := newWithBackend(&Config{
+		QueueSize: 8, BatchSize: 1, FlushIntervalMs: 1,
+		Policies: []Policy{{ServerTags: []string{"direct"}, IPv4Set: "inet@bypass@direct4"}},
+	}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.Probe(); err != nil {
+		t.Fatal(err)
+	}
+	ip := bcnet.IP(net.ParseIP("192.0.2.20").To4())
+	base := time.Now()
+
+	// Initial write with TTL=30s.
+	writer.Emit(appdns.Result{ServerTag: "direct", TTL: 30, At: base, IPs: []bcnet.IP{ip}})
+	deadline := time.Now().Add(time.Second)
+	for writer.Status().Applied != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	// Shorter TTL must be deduplicated.
+	writer.Emit(appdns.Result{ServerTag: "direct", TTL: 10, At: base, IPs: []bcnet.IP{ip}})
+	time.Sleep(20 * time.Millisecond)
+	if got := writer.Status().Applied; got != 1 {
+		t.Fatalf("shorter TTL should have been deduplicated, applied=%d", got)
+	}
+
+	// Longer TTL must refresh the kernel element.
+	writer.Emit(appdns.Result{ServerTag: "direct", TTL: 120, At: base, IPs: []bcnet.IP{ip}})
+	deadline = time.Now().Add(time.Second)
+	for writer.Status().Applied != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if writer.Status().Applied != 2 {
+		t.Fatalf("extended TTL did not trigger refresh: %#v", writer.Status())
+	}
+
+	// Same TTL with a later At timestamp (+10s) must also refresh.
+	writer.Emit(appdns.Result{ServerTag: "direct", TTL: 120, At: base.Add(10 * time.Second), IPs: []bcnet.IP{ip}})
+	deadline = time.Now().Add(time.Second)
+	for writer.Status().Applied != 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	backend.mu.Lock()
+	writes := append([]update(nil), backend.updates...)
+	backend.mu.Unlock()
+	if len(writes) != 3 {
+		t.Fatalf("writes=%d, want 3 (initial + longer TTL + shifted At)", len(writes))
+	}
+	if writes[1].timeout < 118*time.Second || writes[2].timeout < 128*time.Second {
+		t.Fatalf("unexpected refresh timeouts: %v, %v", writes[1].timeout, writes[2].timeout)
+	}
+}

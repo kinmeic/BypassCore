@@ -107,7 +107,10 @@ func (c *dnsRawCache) get(query []byte, now time.Time) ([]byte, bool) {
 	response.RecursionDesired = request.RecursionDesired
 	response.CheckingDisabled = request.CheckingDisabled
 	response.Questions = append([]dnsmessage.Question(nil), request.Questions...)
-	elapsed := uint32(now.Sub(stored) / time.Second)
+	var elapsed uint32
+	if now.After(stored) {
+		elapsed = uint32(now.Sub(stored) / time.Second)
+	}
 	remaining := uint32(expires.Sub(now) / time.Second)
 	adjustResourceTTLs(response.Answers, elapsed, remaining)
 	adjustResourceTTLs(response.Authorities, elapsed, remaining)
@@ -144,8 +147,11 @@ func (c *dnsRawCache) put(query, response []byte, now time.Time) {
 		return
 	}
 	var message dnsmessage.Message
-	if message.Unpack(response) != nil || message.Truncated ||
-		(message.RCode != dnsmessage.RCodeSuccess && message.RCode != dnsmessage.RCodeNameError) {
+	if message.Unpack(response) != nil || message.Truncated {
+		return
+	}
+	extRCode := rawResponseExtendedRCode(&message)
+	if extRCode != dnsmessage.RCodeSuccess && extRCode != dnsmessage.RCodeNameError {
 		return
 	}
 	ttl, ok := rawResponseTTL(&message)
@@ -178,6 +184,16 @@ func (c *dnsRawCache) put(query, response []byte, now time.Time) {
 	for len(c.entries) > c.max || c.bytes > c.maxBytes {
 		c.removeElement(c.lru.Back())
 	}
+}
+
+func rawResponseExtendedRCode(message *dnsmessage.Message) dnsmessage.RCode {
+	rcode := message.RCode
+	for _, extra := range message.Additionals {
+		if extra.Header.Type == dnsmessage.TypeOPT {
+			return dnsmessage.RCode(extra.Header.TTL>>24)<<4 | (rcode & 0x0f)
+		}
+	}
+	return rcode
 }
 
 func rawResponseTTL(message *dnsmessage.Message) (uint32, bool) {

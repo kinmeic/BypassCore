@@ -109,13 +109,13 @@ func startUDP(cfg *Config, d *dispatcher.Dispatcher, onState func(string, error)
 	if err != nil {
 		return nil, err
 	}
-	addr := net.JoinHostPort(cfg.Listen, strconv.Itoa(cfg.Port))
+	addr := net.JoinHostPort(normalizedInboundListen(cfg), strconv.Itoa(cfg.Port))
 
 	// Create a raw UDP socket with IP_TRANSPARENT + IP_RECVORIGDSTADDR.
 	// We can't use net.ListenUDP because it doesn't set these socket options
 	// before bind. We need to set them on the socket fd before binding.
 	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
+		Control: func(netName, address string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
 				// SO_REUSEADDR + SO_REUSEPORT
@@ -125,6 +125,19 @@ func startUDP(cfg *Config, d *dispatcher.Dispatcher, onState func(string, error)
 				}
 				if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
 					sockErr = err
+					return
+				}
+				if netName == "udp6" {
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_TRANSPARENT, 1); err != nil {
+						sockErr = err
+						return
+					}
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_RECVORIGDSTADDR, 1); err != nil {
+						sockErr = err
+						return
+					}
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_RECVORIGDSTADDR, 1)
 					return
 				}
 				// IP_TRANSPARENT — allows binding to non-local addresses (for spoofing src in replies)
@@ -148,14 +161,7 @@ func startUDP(cfg *Config, d *dispatcher.Dispatcher, onState func(string, error)
 		},
 	}
 
-	network := "udp"
-	if ip := net.ParseIP(strings.Trim(cfg.Listen, "[]")); ip != nil {
-		if ip.To4() != nil {
-			network = "udp4"
-		} else {
-			network = "udp6"
-		}
-	}
+	network := inboundListenNetwork("udp", cfg)
 	pc, err := lc.ListenPacket(context.Background(), network, addr)
 	if err != nil {
 		return nil, errors.New("UDP tproxy listen failed: ", addr).Base(err)

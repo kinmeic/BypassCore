@@ -80,6 +80,36 @@ func TestDNSRawCacheByteLimit(t *testing.T) {
 	}
 }
 
+func TestDNSRawCacheDoesNotCacheExtendedRCodeError(t *testing.T) {
+	cache, err := newDNSRawCache(4, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	query := dnsQuery(t, 7, dnsmessage.TypeTXT)
+	message := unpackDNS(t, query)
+	message.Response = true
+	message.RecursionAvailable = true
+	message.RCode = dnsmessage.RCodeSuccess // low 4 bits of BADVERS (16)
+	message.Answers = []dnsmessage.Resource{{
+		Header: dnsmessage.ResourceHeader{Name: message.Questions[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+		Body:   &dnsmessage.TXTResource{TXT: []string{"should-not-cache"}},
+	}}
+	var optHeader dnsmessage.ResourceHeader
+	if err := optHeader.SetEDNS0(1232, dnsmessage.RCode(16), false); err != nil {
+		t.Fatal(err)
+	}
+	message.Additionals = []dnsmessage.Resource{{Header: optHeader, Body: &dnsmessage.OPTResource{}}}
+	wire, err := message.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.put(query, wire, now)
+	if _, ok := cache.get(query, now); ok {
+		t.Fatal("raw cache stored a BADVERS extended-RCODE response")
+	}
+}
+
 func BenchmarkDNSRawCacheHit(b *testing.B) {
 	cache, _ := newDNSRawCache(4096, 3600)
 	query := dnsQuery(b, 1, dnsmessage.TypeTXT)

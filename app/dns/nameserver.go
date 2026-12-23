@@ -19,6 +19,23 @@ import (
 	dns_feature "github.com/eugene/bypasscore/features/dns"
 )
 
+const defaultClientTimeout = 4000 * time.Millisecond
+
+type clientTimeoutKey struct{}
+
+func contextWithClientTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, clientTimeoutKey{}, timeout)
+}
+
+func clientTimeoutFromContext(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if timeout, ok := ctx.Value(clientTimeoutKey{}).(time.Duration); ok && timeout > 0 {
+			return timeout
+		}
+	}
+	return defaultClientTimeout
+}
+
 // Server is the interface implemented by each transport (UDP/TCP/DoT/DoH/local).
 type Server interface {
 	// Name of the server (for logging).
@@ -178,7 +195,7 @@ func NewClient(
 		}
 	}
 
-	timeout := 4000 * time.Millisecond
+	timeout := defaultClientTimeout
 	if ns.TimeoutMs > 0 {
 		timeout = time.Duration(ns.TimeoutMs) * time.Millisecond
 	}
@@ -225,7 +242,12 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns_feature.
 		return nil, 0, dns_feature.ErrEmptyResponse
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = defaultClientTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx = contextWithClientTimeout(ctx, timeout)
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: c.tag})
 	ctx = session.ContextWithContent(ctx, &session.Content{Protocol: "dns", SkipDNSResolve: true})
 	ips, ttl, err := c.server.QueryIP(ctx, domain, option)
@@ -284,7 +306,11 @@ func (c *Client) QueryRaw(ctx context.Context, query []byte) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("DNS server ", c.Name(), " does not support raw queries")
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = defaultClientTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: c.tag})
 	ctx = session.ContextWithContent(ctx, &session.Content{Protocol: "dns", SkipDNSResolve: true})

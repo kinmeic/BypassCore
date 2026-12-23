@@ -53,3 +53,21 @@ func TestTCPIdleTimeoutFromConfig(t *testing.T) {
 		t.Fatal("out-of-range field accepted")
 	}
 }
+
+func TestInboundNormalizationForTproxyAndListen(t *testing.T) {
+	if got := normalizedInboundType(" tproxy "); got != "tproxy" {
+		t.Fatalf("normalizedInboundType = %q, want tproxy", got)
+	}
+	if got := normalizedInboundListen(&Config{Listen: " [::1] "}); got != "::1" {
+		t.Fatalf("normalizedInboundListen = %q, want ::1", got)
+	}
+	if got := inboundListenNetwork("tcp", &Config{Listen: " [::1] "}); got != "tcp6" {
+		t.Fatalf("inboundListenNetwork(tcp, [::1]) = %q, want tcp6", got)
+	}
+	if got := inboundListenNetwork("tcp", &Config{Listen: " 127.0.0.1 "}); got != "tcp4" {
+		t.Fatalf("inboundListenNetwork(tcp, 127.0.0.1) = %q, want tcp4", got)
+	}
+	if got := inboundListenNetwork("udp", &Config{Listen: " [::] "}); got != "udp6" {
+		t.Fatalf("inboundListenNetwork(udp, [::]) = %q, want udp6", got)
+	}
+}

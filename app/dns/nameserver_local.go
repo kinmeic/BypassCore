@@ -81,7 +81,15 @@ func NewLocalNameServer() *LocalNameServer {
 
 // NewLocalDNSClient creates a Client wrapping a local-resolver server.
 func NewLocalDNSClient(ipOption dns_feature.IPOption) *Client {
-	return &Client{server: NewLocalNameServer(), ipOption: &ipOption}
+	server := NewLocalNameServer()
+	return &Client{
+		server:      server,
+		ipOption:    &ipOption,
+		timeout:     defaultClientTimeout,
+		localDirect: true,
+		metricTag:   "_default",
+		status:      UpstreamStatus{ServerTag: "_default", Name: server.Name()},
+	}
 }
 
 // localClient adapts a LocalNameServer to the featdns.Client interface for use

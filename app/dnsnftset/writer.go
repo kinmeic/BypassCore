@@ -13,10 +13,25 @@ import (
 	commonmetrics "github.com/eugene/bypasscore/common/metrics"
 )
 
+const knownRefreshThreshold = 500 * time.Millisecond
+
 type update struct {
-	set     setRef
-	key     []byte
-	timeout time.Duration
+	set       setRef
+	key       []byte
+	timeout   time.Duration
+	expiresAt time.Time
+}
+
+type knownEntry struct {
+	expiresAt     time.Time
+	staticOverlap bool
+}
+
+func ceilSeconds(d time.Duration) time.Duration {
+	if d <= time.Second {
+		return time.Second
+	}
+	return ((d + time.Second - 1) / time.Second) * time.Second
 }
 
 type backend interface {
@@ -145,9 +160,17 @@ func (w *Writer) Emit(result appdns.Result) {
 	if len(refs) == 0 || len(result.IPs) == 0 {
 		return
 	}
+	at := result.At
+	if at.IsZero() {
+		at = time.Now()
+	}
 	ttl := time.Duration(result.TTL) * time.Second
 	if ttl <= 0 {
 		ttl = time.Second
+	}
+	expiresAt := at.Add(ttl)
+	if !expiresAt.After(time.Now()) {
+		return
 	}
 	updates := make([]update, 0, len(refs)*len(result.IPs))
 	for _, raw := range result.IPs {
@@ -165,7 +188,7 @@ func (w *Writer) Emit(result appdns.Result) {
 				key = ip.To16()
 			}
 			if key != nil {
-				updates = append(updates, update{set: ref, key: append([]byte(nil), key...), timeout: ttl})
+				updates = append(updates, update{set: ref, key: append([]byte(nil), key...), timeout: ttl, expiresAt: expiresAt})
 			}
 		}
 	}
@@ -263,7 +286,7 @@ func (w *Writer) run() {
 	}
 	var timerC <-chan time.Time
 	var pending []update
-	known := make(map[string]time.Time)
+	known := make(map[string]knownEntry)
 	knownGeneration := w.probeGeneration.Load()
 	flush := func(all bool) {
 		for len(pending) >= w.config.BatchSize || all && len(pending) > 0 {
@@ -330,24 +353,33 @@ func (w *Writer) run() {
 	}
 }
 
-func (w *Writer) flush(raw []update, known map[string]time.Time) {
+func (w *Writer) flush(raw []update, known map[string]knownEntry) {
 	now := time.Now()
 	unique := make([]update, 0, len(raw))
 	indices := make(map[string]int, len(raw))
 	keys := make([]string, 0, len(raw))
 	for _, candidate := range raw {
-		key := candidate.set.String() + "/" + fmt.Sprint(candidate.set.ipVersion) + "/" + string(candidate.key)
-		if expiry, exists := known[key]; exists && expiry.After(now) {
-			w.deduplicated.Add(1)
+		remaining := candidate.expiresAt.Sub(now)
+		if remaining <= 0 {
 			continue
 		}
+		timeout := ceilSeconds(remaining)
+		key := candidate.set.String() + "/" + fmt.Sprint(candidate.set.ipVersion) + "/" + string(candidate.key)
+		if entry, exists := known[key]; exists && entry.expiresAt.After(now) {
+			if entry.staticOverlap || candidate.expiresAt.Sub(entry.expiresAt) < knownRefreshThreshold {
+				w.deduplicated.Add(1)
+				continue
+			}
+		}
 		if index, exists := indices[key]; exists {
-			if candidate.timeout > unique[index].timeout {
-				unique[index].timeout = candidate.timeout
+			if candidate.expiresAt.After(unique[index].expiresAt) {
+				unique[index].expiresAt = candidate.expiresAt
+				unique[index].timeout = timeout
 			}
 			w.deduplicated.Add(1)
 			continue
 		}
+		candidate.timeout = timeout
 		indices[key] = len(unique)
 		keys = append(keys, key)
 		unique = append(unique, candidate)
@@ -366,7 +398,7 @@ func (w *Writer) flush(raw []update, known map[string]time.Time) {
 	seenFailures := make(map[string]struct{})
 	for i, result := range results {
 		if result.err == nil && result.applied {
-			known[keys[i]] = now.Add(unique[i].timeout)
+			known[keys[i]] = knownEntry{expiresAt: now.Add(unique[i].timeout)}
 			w.applied.Add(1)
 			commonmetrics.Inc("bypasscore_dns_nftset_elements_total", "result", "applied", "set", unique[i].set.String())
 			continue
@@ -378,7 +410,7 @@ func (w *Writer) flush(raw []update, known map[string]time.Time) {
 			// overlap therefore comes from a static CIDR/range; suppress it for
 			// this DNS TTL, while Probe still invalidates the cache after an
 			// external set flush or recreation.
-			known[keys[i]] = now.Add(unique[i].timeout)
+			known[keys[i]] = knownEntry{expiresAt: now.Add(unique[i].timeout), staticOverlap: true}
 			w.existing.Add(1)
 			commonmetrics.Inc("bypasscore_dns_nftset_elements_total", "result", "existing", "set", unique[i].set.String())
 			continue
@@ -403,8 +435,8 @@ func (w *Writer) flush(raw []update, known map[string]time.Time) {
 	// Bound the dedupe map even when upstreams return many one-shot addresses.
 	const maxKnownElements = 65536
 	if len(known) > maxKnownElements {
-		for key, expiry := range known {
-			if !expiry.After(now) {
+		for key, entry := range known {
+			if !entry.expiresAt.After(now) {
 				delete(known, key)
 			}
 		}

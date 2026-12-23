@@ -165,6 +165,16 @@ func normalizedInboundListen(cfg *Config) string {
 	return value
 }
 
+func inboundListenNetwork(base string, cfg *Config) string {
+	if ip := net.ParseIP(normalizedInboundListen(cfg)); ip != nil {
+		if ip.To4() != nil {
+			return base + "4"
+		}
+		return base + "6"
+	}
+	return base
+}
+
 func normalizedInboundType(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {

@@ -4,12 +4,12 @@ import (
 	"context"
 	go_errors "errors"
 	stdnet "net"
+	"sync"
 	"time"
 
 	"github.com/eugene/bypasscore/common/errors"
 	"github.com/eugene/bypasscore/common/log"
 	"github.com/eugene/bypasscore/common/net"
-	"github.com/eugene/bypasscore/common/signal/pubsub"
 	"github.com/eugene/bypasscore/features/dns"
 )
 
@@ -41,7 +41,7 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
 					return ips, uint32(ttl), err
 				}
-				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
+				if cache.serveStale && err == nil && len(ips) > 0 && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
 					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
 					go pull(ctx, s, fqdn, option)
@@ -57,10 +57,46 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 }
 
 func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {
-	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clientTimeoutFromContext(ctx))
 	defer cancel()
 
 	fetch(nctx, s, fqdn, option)
+}
+
+type inflightCall struct {
+	done chan struct{}
+	res  result
+
+	mu   sync.Mutex
+	rec4 *IPRecord
+	rec6 *IPRecord
+}
+
+func (c *inflightCall) setV4(rec *IPRecord) {
+	c.mu.Lock()
+	c.rec4 = rec
+	c.mu.Unlock()
+}
+
+func (c *inflightCall) setV6(rec *IPRecord) {
+	c.mu.Lock()
+	c.rec6 = rec
+	c.mu.Unlock()
+}
+
+func (c *inflightCall) partialResult(option dns.IPOption) ([]net.IP, uint32, bool) {
+	c.mu.Lock()
+	rec4, rec6 := c.rec4, c.rec6
+	c.mu.Unlock()
+	ips, ttl, err := merge(option, rec4, rec6)
+	if err != nil || len(ips) == 0 {
+		return nil, 0, false
+	}
+	var rTTL uint32 = 1
+	if ttl > 0 {
+		rTTL = uint32(ttl)
+	}
+	return ips, rTTL, true
 }
 
 func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
@@ -74,23 +110,58 @@ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOp
 		key = key + "6"
 	}
 
-	resultCh := s.getCacheController().requestGroup.DoChan(key, func() (any, error) {
+	cache := s.getCacheController()
+	cache.inflightMu.Lock()
+	if cache.inflight == nil {
+		cache.inflight = make(map[string]*inflightCall)
+	}
+	call, exists := cache.inflight[key]
+	if !exists {
+		call = &inflightCall{done: make(chan struct{})}
+		cache.inflight[key] = call
+	}
+	cache.inflightMu.Unlock()
+
+	if !exists {
 		// A shared lookup must not inherit the first waiter's cancellation or
-		// deadline. Bound the actual exchange independently; every waiter still
-		// observes its own context below.
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-		defer cancel()
-		return doFetch(fetchCtx, s, fqdn, option), nil
-	})
+		// deadline. Bound the actual exchange independently using the client
+		// timeout budget; every waiter still observes its own context below.
+		timeout := clientTimeoutFromContext(ctx)
+		go func() {
+			defer func() {
+				cache.inflightMu.Lock()
+				if cache.inflight[key] == call {
+					delete(cache.inflight, key)
+				}
+				cache.inflightMu.Unlock()
+				close(call.done)
+			}()
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+			defer cancel()
+			call.res = doFetchWithState(fetchCtx, s, fqdn, option, call)
+		}()
+	}
+
 	select {
+	case <-call.done:
+		return call.res.ips, call.res.ttl, call.res.error
 	case <-ctx.Done():
-		return nil, 0, ctx.Err()
-	case flightResult := <-resultCh:
-		if flightResult.Err != nil {
-			return nil, 0, flightResult.Err
+		// If the shared lookup completed just as our context expired, return it.
+		select {
+		case <-call.done:
+			if call.res.error == nil && len(call.res.ips) > 0 {
+				return call.res.ips, call.res.ttl, nil
+			}
+		default:
 		}
-		ret := flightResult.Val.(result)
-		return ret.ips, ret.ttl, ret.error
+		// On deadline expiry for dual-stack queries, preserve any address family
+		// that already succeeded instead of discarding it.
+		if go_errors.Is(ctx.Err(), context.DeadlineExceeded) && option.IPv4Enable && option.IPv6Enable {
+			if ips, ttl, ok := call.partialResult(option); ok {
+				return ips, ttl, nil
+			}
+		}
+		return nil, 0, ctx.Err()
 	}
 }
 
@@ -101,43 +172,89 @@ type result struct {
 }
 
 func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) result {
-	sub4, sub6 := s.getCacheController().registerSubscribers(fqdn, option)
+	return doFetchWithState(ctx, s, fqdn, option, nil)
+}
+
+func doFetchWithState(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption, call *inflightCall) result {
+	cache := s.getCacheController()
+	sub4, sub6 := cache.registerSubscribers(fqdn, option)
 	defer closeSubscribers(sub4, sub6)
 
 	err4Ch, err6Ch := make(chan error, 1), make(chan error, 1)
-	onEvent := func(sub *pubsub.Subscriber, errCh <-chan error) (*IPRecord, error) {
-		if sub == nil {
-			return nil, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-s.getCacheController().done:
-			return nil, stdnet.ErrClosed
-		case err := <-errCh:
-			return nil, err
-		case msg := <-sub.Wait():
-			sub.Close()
-			return msg.(*IPRecord), nil // should panic
-		}
-	}
+	var ch4, ch6 <-chan any
+	var e4Ch, e6Ch <-chan error
+	remaining := 0
 
 	start := time.Now()
 	// Associate transport failures with their family. An AAAA failure must not
 	// consume the A subscription and then leave us waiting for the failed AAAA.
 	if sub4 != nil {
+		ch4 = sub4.Wait()
+		e4Ch = err4Ch
+		remaining++
 		v4 := option
 		v4.IPv6Enable = false
 		s.sendQuery(ctx, err4Ch, fqdn, v4)
 	}
 	if sub6 != nil {
+		ch6 = sub6.Wait()
+		e6Ch = err6Ch
+		remaining++
 		v6 := option
 		v6.IPv4Enable = false
 		s.sendQuery(ctx, err6Ch, fqdn, v6)
 	}
 
-	rec4, err4 := onEvent(sub4, err4Ch)
-	rec6, err6 := onEvent(sub6, err6Ch)
+	var rec4, rec6 *IPRecord
+	var err4, err6 error
+	for remaining > 0 {
+		select {
+		case <-ctx.Done():
+			if ch4 != nil {
+				err4 = ctx.Err()
+			}
+			if ch6 != nil {
+				err6 = ctx.Err()
+			}
+			remaining = 0
+		case <-cache.done:
+			if ch4 != nil {
+				err4 = stdnet.ErrClosed
+			}
+			if ch6 != nil {
+				err6 = stdnet.ErrClosed
+			}
+			remaining = 0
+		case err := <-e4Ch:
+			err4 = err
+			ch4, e4Ch = nil, nil
+			remaining--
+		case msg := <-ch4:
+			sub4.Close()
+			if rec, ok := msg.(*IPRecord); ok {
+				rec4 = rec
+				if call != nil {
+					call.setV4(rec)
+				}
+			}
+			ch4, e4Ch = nil, nil
+			remaining--
+		case err := <-e6Ch:
+			err6 = err
+			ch6, e6Ch = nil, nil
+			remaining--
+		case msg := <-ch6:
+			sub6.Close()
+			if rec, ok := msg.(*IPRecord); ok {
+				rec6 = rec
+				if call != nil {
+					call.setV6(rec)
+				}
+			}
+			ch6, e6Ch = nil, nil
+			remaining--
+		}
+	}
 
 	var errs []error
 	if err4 != nil {
@@ -157,7 +274,7 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 		rTTL = 1
 	}
 
-	log.Record(&log.DNSLog{Server: s.getCacheController().name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
+	log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
 	return result{ips, rTTL, err}
 }
 

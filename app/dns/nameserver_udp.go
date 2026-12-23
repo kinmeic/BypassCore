@@ -111,80 +111,131 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
 	}
 }
 
-// sendOneQuery sends a single DNS message over UDP and processes the response.
-func (s *ClassicNameServer) sendOneQuery(ctx context.Context, noResponseErrCh chan<- error, req *dnsRequest) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(8 * time.Second)
+func hasOPTRecord(msg *dnsmessage.Message) bool {
+	if msg == nil {
+		return false
 	}
-	conn, err := s.dialRaw(ctx, s.address)
+	for _, extra := range msg.Additionals {
+		if extra.Header.Type == dnsmessage.TypeOPT {
+			return true
+		}
+	}
+	return false
+}
+
+// sendOneQuery sends a single DNS message over UDP, retrying with EDNS0 or
+// falling back to TCP when the upstream response is truncated.
+func (s *ClassicNameServer) sendOneQuery(ctx context.Context, noResponseErrCh chan<- error, req *dnsRequest) {
+	ipRec, err := s.exchangeUDP(ctx, req)
 	if err != nil {
 		if noResponseErrCh != nil {
 			noResponseErrCh <- err
 		}
-		errors.LogErrorInner(ctx, err, s.Name(), " failed to dial UDP")
 		return
 	}
+
+	// If truncated and the query had no OPT record yet, retry once over UDP with EDNS0.
+	if ipRec.RawHeader != nil && ipRec.RawHeader.Truncated && !hasOPTRecord(req.msg) {
+		opt := new(dnsmessage.Resource)
+		common.Must(opt.Header.SetEDNS0(1350, dnsmessage.RCodeSuccess, true))
+		opt.Body = &dnsmessage.OPTResource{}
+		newMsg := *req.msg
+		additionals := make([]dnsmessage.Resource, len(req.msg.Additionals)+1)
+		copy(additionals, req.msg.Additionals)
+		additionals[len(req.msg.Additionals)] = *opt
+		newMsg.Additionals = additionals
+		newMsg.ID = s.newReqID()
+		retryReq := *req
+		retryReq.msg = &newMsg
+		retryRec, retryErr := s.exchangeUDP(ctx, &retryReq)
+		if retryErr == nil && retryRec.RCode != dnsmessage.RCodeFormatError && retryRec.RCode != dnsmessage.RCode(16) {
+			ipRec = retryRec
+			req = &retryReq
+		}
+	}
+
+	// If still truncated (or already carried OPT/ECS, or EDNS0 retry failed/rejected),
+	// fall back to TCP using a fresh query ID.
+	if ipRec.RawHeader != nil && ipRec.RawHeader.Truncated {
+		tcpMsg := *req.msg
+		tcpMsg.ID = s.newReqID()
+		tcpReq := *req
+		tcpReq.msg = &tcpMsg
+		tcpRec, tcpErr := s.exchangeTCPFallback(ctx, &tcpReq)
+		if tcpErr != nil {
+			errors.LogErrorInner(ctx, tcpErr, s.Name(), " TCP fallback failed for dns query")
+			if noResponseErrCh != nil {
+				noResponseErrCh <- tcpErr
+			}
+			return
+		}
+		if tcpRec.RawHeader != nil && tcpRec.RawHeader.Truncated {
+			err := errors.New("DNS TCP fallback response remains truncated")
+			if noResponseErrCh != nil {
+				noResponseErrCh <- err
+			}
+			return
+		}
+		ipRec = tcpRec
+		req = &tcpReq
+	}
+
+	s.cacheController.updateRecord(req, ipRec)
+}
+
+func (s *ClassicNameServer) exchangeUDP(ctx context.Context, req *dnsRequest) (*IPRecord, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(defaultClientTimeout)
+	}
+	conn, err := s.dialRaw(ctx, s.address)
+	if err != nil {
+		errors.LogErrorInner(ctx, err, s.Name(), " failed to dial UDP")
+		return nil, err
+	}
 	defer conn.Close()
+	stopCancellation := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancellation()
 	_ = conn.SetDeadline(deadline)
 
 	b, err := packMessage(req.msg)
 	if err != nil {
-		if noResponseErrCh != nil {
-			noResponseErrCh <- err
-		}
 		errors.LogErrorInner(ctx, err, s.Name(), " failed to pack dns query")
-		return
+		return nil, err
 	}
 	if _, err := conn.Write(b); err != nil {
-		if noResponseErrCh != nil {
-			noResponseErrCh <- err
-		}
 		errors.LogErrorInner(ctx, err, s.Name(), " failed to send dns query")
-		return
+		return nil, err
 	}
 
-	respBuf := make([]byte, 1352) // 1352 accommodates EDNS0 1350 + 2-byte length headroom
+	respBuf := make([]byte, 4096)
 	n, err := conn.Read(respBuf)
 	if err != nil {
-		if noResponseErrCh != nil {
-			noResponseErrCh <- err
-		}
 		errors.LogErrorInner(ctx, err, s.Name(), " failed to read dns response")
-		return
+		return nil, err
 	}
 
 	ipRec, err := parseResponseForRequest(respBuf[:n], req)
 	if err != nil {
 		errors.LogErrorInner(ctx, err, s.Name(), " failed to parse dns response")
-		if noResponseErrCh != nil {
-			noResponseErrCh <- err
-		}
-		return
+		return nil, err
 	}
+	return ipRec, nil
+}
 
-	// If truncated, retry with EDNS0 (request larger UDP payload size).
-	if ipRec.RawHeader.Truncated && len(req.msg.Additionals) == 0 {
-		opt := new(dnsmessage.Resource)
-		common.Must(opt.Header.SetEDNS0(1350, 0xfe00, true))
-		opt.Body = &dnsmessage.OPTResource{}
-		newMsg := *req.msg
-		newMsg.Additionals = append(newMsg.Additionals, *opt)
-		newMsg.ID = s.newReqID()
-		retryReq := *req
-		retryReq.msg = &newMsg
-		s.sendOneQuery(ctx, noResponseErrCh, &retryReq)
-		return
+func (s *ClassicNameServer) exchangeTCPFallback(ctx context.Context, req *dnsRequest) (*IPRecord, error) {
+	b, err := packMessage(req.msg)
+	if err != nil {
+		return nil, err
 	}
-	if ipRec.RawHeader.Truncated {
-		err := errors.New("DNS UDP response remains truncated after EDNS retry")
-		if noResponseErrCh != nil {
-			noResponseErrCh <- err
-		}
-		return
+	tcpDestination := bcnet.TCPDestination(s.address.Address, s.address.Port)
+	resp, err := exchangeRawTCP(ctx, b, func(dialCtx context.Context) (net.Conn, error) {
+		return s.dialRaw(dialCtx, tcpDestination)
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	s.cacheController.updateRecord(req, ipRec)
+	return parseResponseForRequest(resp, req)
 }
 
 func (s *ClassicNameServer) Close() error { return s.cacheController.Close() }
@@ -203,9 +254,11 @@ func (s *ClassicNameServer) QueryRaw(ctx context.Context, query []byte) ([]byte,
 		return nil, err
 	}
 	defer conn.Close()
+	stopCancellation := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancellation()
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		deadline = time.Now().Add(8 * time.Second)
+		deadline = time.Now().Add(defaultClientTimeout)
 	}
 	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write(query); err != nil {
