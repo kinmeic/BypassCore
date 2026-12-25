@@ -446,6 +446,16 @@ type leasedConn struct {
 	once           sync.Once
 }
 
+// DirectUDP allows the packet relay to wait without holding a 64 KiB
+// buffer, while preserving the download accounting normally done by Read.
+func (c *leasedConn) DirectUDP() (*net.UDPConn, func(int)) {
+	udp, ok := c.Conn.(*net.UDPConn)
+	if !ok {
+		return nil, nil
+	}
+	return udp, func(n int) { c.downloadBytes.Add(int64(n)) }
+}
+
 func (c *leasedConn) Read(buffer []byte) (int, error) {
 	n, err := c.Conn.Read(buffer)
 	if n > 0 {

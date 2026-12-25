@@ -123,6 +123,15 @@ SOCKS 请求携带的域名/IP和端口会直接成为路由目标，因此 `dom
 连接数与内存持续上涨。该设置同样适用于 `redirect`、`tproxy` 的 TCP 入站，且可通过
 SIGHUP 热重载修改。
 
+半关闭后，只要反向传输持续有进展，就会继续转发。禁用普通空闲回收时，
+半关闭连接仍会在连续空闲 30 秒后关闭。
+
+每个 SOCKS、redirect 或 TPROXY 监听器可用 `maxTCPConnections` 设置 TCP
+连接总上限，默认 4096，包括正在握手的连接。`maxTCPConnectionsPerSource`
+按来源 IP 限制并发，默认 0 表示只使用总上限。经过同一台前置代理的连接会
+共享来源 IP。热重载调低上限后保留已有连接，等待用量降到上限以下再接收新连接。
+可通过 `bypasscore_tcp_rejected_total` 查看超限拒绝次数。
+
 ### 按规则选择远端 Caddy HTTPS 出口
 
 HTTPS CONNECT 是一个普通 tagged outbound，而不是全局 upstream。入口 Caddy
@@ -340,6 +349,13 @@ UDP 请求会被静默丢弃，避免形成 DNS 反射入口；限流器的客�
 {"tag":"doh-in","type":"doh","listen":"0.0.0.0","port":8443,"network":"tcp","dnsCertificateFile":"server.crt","dnsKeyFile":"server.key","dnsDoHPath":"/dns-query","dnsAllowedClients":["192.168.0.0/16"]}
 ```
 
+DNS、DoT 和 DoH 监听器热重载时保留已占用的查询和连接名额，默认上限分别为
+256 和 128。每个启用缓存的上游最多保留 16,384 个域名，估算内存预算为
+16 MiB，超过任一限制即淘汰最久未更新的记录。此预算不包含独立的原始报文缓存。
+
+原生直连 UDP 在等待数据时归还回包缓冲区。SOCKS 和 WireGuard 等封装连接
+仍通过各自的协议读取数据，每个活跃会话需为回包缓冲区预留约 64 KiB。
+
 UDP TPROXY 的资源预算可按设备内存和并发量配置：
 
 ```json
@@ -488,4 +504,14 @@ TPROXY、IPv6、SOCKS5 UDP、透明回复源地址恢复、IPv4/IPv6 UDP/TCP DNS
 integration/netns/run.sh
 go test -c -o /tmp/bypasscore-dnsnftset.test ./app/dnsnftset
 sudo env BYPASSCORE_NFTSET_INTEGRATION=1 /tmp/bypasscore-dnsnftset.test -test.run '^TestKernelNFTSetWriter$' -test.v
+```
+
+## 转发压力测试与分配基准
+
+下面的测试使用内存管道反复建立双向隧道，检查传输内容、关闭和堆占用。
+可调整并发数和运行时长。基准测试使用模拟连接，只衡量本地处理开销。
+
+```sh
+BYPASSCORE_SOAK=30m BYPASSCORE_WORKERS=256 go test ./transport -run '^TestBridgeSoak$' -v -count=1 -timeout=35m
+go test ./transport ./app/dns -run '^$' -bench 'Benchmark(BridgeCopy|RawDNS)' -benchmem -count=3
 ```

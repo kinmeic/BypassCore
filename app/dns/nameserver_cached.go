@@ -44,7 +44,7 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 				if cache.serveStale && err == nil && len(ips) > 0 && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
 					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
-					go pull(ctx, s, fqdn, option)
+					startFetch(ctx, s, fqdn, option)
 					return ips, 1, err
 				}
 			}
@@ -54,13 +54,6 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 	}
 
 	return fetch(ctx, s, fqdn, option)
-}
-
-func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {
-	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clientTimeoutFromContext(ctx))
-	defer cancel()
-
-	fetch(nctx, s, fqdn, option)
 }
 
 type inflightCall struct {
@@ -99,7 +92,9 @@ func (c *inflightCall) partialResult(option dns.IPOption) ([]net.IP, uint32, boo
 	return ips, rTTL, true
 }
 
-func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
+// Stale hits only need to start or join the exchange. They never need a
+// waiting goroutine or an additional timeout timer.
+func startFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) *inflightCall {
 	key := fqdn
 	switch {
 	case option.IPv4Enable && option.IPv6Enable:
@@ -141,6 +136,14 @@ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOp
 			call.res = doFetchWithState(fetchCtx, s, fqdn, option, call)
 		}()
 	}
+	return call
+}
+
+func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	call := startFetch(ctx, s, fqdn, option)
 
 	select {
 	case <-call.done:
@@ -180,9 +183,8 @@ func doFetchWithState(ctx context.Context, s CachedNameserver, fqdn string, opti
 	sub4, sub6 := cache.registerSubscribers(fqdn, option)
 	defer closeSubscribers(sub4, sub6)
 
-	err4Ch, err6Ch := make(chan error, 1), make(chan error, 1)
 	var ch4, ch6 <-chan any
-	var e4Ch, e6Ch <-chan error
+	var e4Ch, e6Ch chan error
 	remaining := 0
 
 	start := time.Now()
@@ -190,19 +192,19 @@ func doFetchWithState(ctx context.Context, s CachedNameserver, fqdn string, opti
 	// consume the A subscription and then leave us waiting for the failed AAAA.
 	if sub4 != nil {
 		ch4 = sub4.Wait()
-		e4Ch = err4Ch
+		e4Ch = make(chan error, 1)
 		remaining++
 		v4 := option
 		v4.IPv6Enable = false
-		s.sendQuery(ctx, err4Ch, fqdn, v4)
+		s.sendQuery(ctx, e4Ch, fqdn, v4)
 	}
 	if sub6 != nil {
 		ch6 = sub6.Wait()
-		e6Ch = err6Ch
+		e6Ch = make(chan error, 1)
 		remaining++
 		v6 := option
 		v6.IPv4Enable = false
-		s.sendQuery(ctx, err6Ch, fqdn, v6)
+		s.sendQuery(ctx, e6Ch, fqdn, v6)
 	}
 
 	var rec4, rec6 *IPRecord

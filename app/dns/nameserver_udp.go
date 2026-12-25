@@ -40,7 +40,7 @@ func NewClassicNameServer(address bcnet.Destination, disableCache bool, serveSta
 		clientIP:        clientIP,
 		dial: func(ctx context.Context, dest bcnet.Destination) (net.Conn, error) {
 			d := net.Dialer{}
-			return d.DialContext(ctx, "udp", dest.NetAddr())
+			return d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
 		},
 	}
 	errors.LogInfo(context.Background(), "DNS: created UDP client for ", address.NetAddr())
@@ -245,6 +245,8 @@ func (s *ClassicNameServer) QueryIP(ctx context.Context, domain string, option d
 	return queryIP(ctx, s, domain, option)
 }
 
+var rawDNSBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
+
 // QueryRaw forwards an arbitrary DNS message over the configured UDP
 // transport. The caller validates the response association and handles
 // client-facing UDP truncation.
@@ -264,12 +266,15 @@ func (s *ClassicNameServer) QueryRaw(ctx context.Context, query []byte) ([]byte,
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
-	response := make([]byte, 65535)
-	n, err := conn.Read(response)
+	buf := rawDNSBuffers.Get().(*[65535]byte)
+	n, err := conn.Read(buf[:])
 	if err != nil {
+		rawDNSBuffers.Put(buf)
 		return nil, err
 	}
-	response = append([]byte(nil), response[:n]...)
+	response := append([]byte(nil), buf[:n]...)
+	rawDNSBuffers.Put(buf)
+
 	if n >= 4 && response[2]&0x02 != 0 {
 		tcpDestination := bcnet.TCPDestination(s.address.Address, s.address.Port)
 		tcpResponse, tcpErr := exchangeRawTCP(ctx, query, func(ctx context.Context) (net.Conn, error) {

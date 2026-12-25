@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
 func TestCloseUnblocksPacketNotification(t *testing.T) {
@@ -51,5 +53,24 @@ func TestCreateNetTUNRejectsDuplicateAddress(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatal("duplicate local address accepted")
+	}
+}
+
+func TestTCPReceiveWindow(t *testing.T) {
+	dev, n, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil, 1420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	var recv tcpip.TCPReceiveBufferSizeRangeOption
+	if err := n.stack.TransportProtocolOption(tcp.ProtocolNumber, &recv); err != nil {
+		t.Fatal(err)
+	}
+	var auto tcpip.TCPModerateReceiveBufferOption
+	if err := n.stack.TransportProtocolOption(tcp.ProtocolNumber, &auto); err != nil {
+		t.Fatal(err)
+	}
+	if recv.Default != 256<<10 || recv.Max != tcp.MaxBufferSize || !auto {
+		t.Fatalf("receive window %+v autotune %v", recv, auto)
 	}
 }

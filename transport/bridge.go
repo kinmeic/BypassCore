@@ -13,6 +13,7 @@ import (
 const (
 	bridgeDrainTimeout = 30 * time.Second
 	bridgeBufferSize   = 32 * 1024
+	initialBufferSize  = 4 * 1024
 
 	// DefaultConnIdleTimeout bounds how long an established tunnel may carry no
 	// traffic in either direction before Bridge closes it. It mirrors Xray's
@@ -63,10 +64,10 @@ func Bridge(a, b net.Conn) error {
 // indefinitely (for example a fronting reverse proxy's keep-alive pool)
 // cannot pin the bridge goroutines and buffers forever. Traffic in either
 // direction counts as activity. A non-positive idleTimeout disables the
-// eviction and restores pure io.Copy semantics.
+// eviction until half-close, when a silent peer gets a bounded drain period.
 func BridgeWithIdleTimeout(a, b net.Conn, idleTimeout time.Duration) error {
 	errCh := make(chan error, 2)
-	guard := newIdleGuard(a, b, idleTimeout)
+	guard := newIdleGuard()
 
 	copyFn := func(dst net.Conn, src net.Conn) {
 		err := copyWithIdleTimeout(dst, src, guard)
@@ -83,57 +84,91 @@ func BridgeWithIdleTimeout(a, b net.Conn, idleTimeout time.Duration) error {
 	go copyFn(b, a) // a→b (client → remote)
 	go copyFn(a, b) // b→a (remote → client)
 
-	firstErr := <-errCh
-	if isIdleTimeoutError(firstErr) {
-		// Idle eviction is a normal lifecycle event, not a failure. Close both
-		// sides immediately instead of draining: the peer already proved it has
-		// nothing to send.
-		_ = a.Close()
-		_ = b.Close()
-		<-errCh
-		return nil
+	// Only this goroutine owns the timer. Recheck the last successful I/O
+	// when it fires so that coalescing timer updates never shortens the TTL.
+	var timer *time.Timer
+	var expiry <-chan time.Time
+	if idleTimeout > 0 {
+		timer = time.NewTimer(idleTimeout)
+		expiry = timer.C
 	}
-	if !isBridgeCloseError(firstErr) {
-		// A fatal error cannot be recovered by draining the other direction.
-		// Closing both sides also guarantees that the second io.Copy exits.
-		_ = a.Close()
-		_ = b.Close()
-		<-errCh
-		return firstErr
-	}
-
-	// Preserve TCP half-close semantics after a clean EOF so a peer can still
-	// send its final response. Bound the drain period so a peer that never
-	// closes cannot retain the bridge and its goroutines forever.
-	timer := time.NewTimer(bridgeDrainTimeout)
-	defer timer.Stop()
-	select {
-	case secondErr := <-errCh:
-		if !isBridgeCloseError(secondErr) && !isIdleTimeoutError(secondErr) {
-			return secondErr
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		return nil
-	case <-timer.C:
+	}()
+	for remaining := 2; remaining > 0; {
+		var failure error
+		select {
+		case err := <-errCh:
+			remaining--
+			if err == nil || err == io.EOF {
+				// A clean EOF only closes one direction. Keep draining as
+				// long as the reverse stream continues to make progress.
+				if remaining > 0 {
+					guard.ping()
+					if timer == nil {
+						idleTimeout = bridgeDrainTimeout
+						timer = time.NewTimer(idleTimeout)
+						expiry = timer.C
+					}
+				}
+				continue
+			}
+			if !isBridgeCloseError(err) && !isIdleTimeoutError(err) {
+				failure = err
+			}
+		case <-expiry:
+			if delay := guard.remaining(idleTimeout); delay > 0 {
+				timer.Reset(delay)
+				continue
+			}
+		}
+		// A local Close, fatal error or idle expiry must unblock both writers.
 		_ = a.Close()
 		_ = b.Close()
-		<-errCh
-		return nil
+		for ; remaining > 0; remaining-- {
+			<-errCh
+		}
+		return failure
 	}
+	return nil
 }
 
+// Keep idle directions small. Pool pointers so returning a buffer doesn't
+// allocate a slice header on every connection.
+var (
+	smallBuffers  = sync.Pool{New: func() any { return new([initialBufferSize]byte) }}
+	streamBuffers = sync.Pool{New: func() any { return new([bridgeBufferSize]byte) }}
+)
+
 // copyWithIdleTimeout copies src→dst. With an active guard it refreshes the
-// shared session deadline on reads and writes; without one it is a plain io.Copy.
+// shared session deadline. Preserve optimized io.Copy paths without a guard.
 func copyWithIdleTimeout(dst, src net.Conn, guard *idleGuard) error {
 	if guard == nil {
-		_, err := io.Copy(dst, src)
-		return err
+		_, writerTo := src.(io.WriterTo)
+		_, readerFrom := dst.(io.ReaderFrom)
+		if writerTo || readerFrom {
+			_, err := io.Copy(dst, src)
+			return err
+		}
 	}
-	buf := make([]byte, bridgeBufferSize)
-	guard.ping()
+	small := smallBuffers.Get().(*[initialBufferSize]byte)
+	buf := small[:]
+	var large *[bridgeBufferSize]byte
+	defer func() {
+		if large != nil {
+			streamBuffers.Put(large)
+		} else {
+			smallBuffers.Put(small)
+		}
+	}()
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			guard.ping()
+			if guard != nil {
+				guard.ping()
+			}
 			if writeErr := writeFullyWithActivity(dst, buf[:n], guard); writeErr != nil {
 				return writeErr
 			}
@@ -141,44 +176,32 @@ func copyWithIdleTimeout(dst, src net.Conn, guard *idleGuard) error {
 		if err != nil {
 			return err
 		}
+		if large == nil && n == len(buf) {
+			large = streamBuffers.Get().(*[bridgeBufferSize]byte)
+			buf = large[:]
+			smallBuffers.Put(small)
+			small = nil
+		}
 	}
 }
 
-// idleGuard applies a session-level idle timeout across both bridge
-// directions: traffic in either direction extends the read/write deadlines of both
-// conns, so a one-way stream (e.g. a long download) is not evicted while it
-// is still making progress. Only when both directions stay silent for the
-// full timeout do the pending reads and writes expire and the bridge close.
 type idleGuard struct {
-	timeout  time.Duration
-	a, b     net.Conn
-	mu       sync.Mutex
-	deadline time.Time
+	mu   sync.Mutex
+	last time.Time
 }
 
-func newIdleGuard(a, b net.Conn, timeout time.Duration) *idleGuard {
-	if timeout <= 0 {
-		return nil
-	}
-	return &idleGuard{timeout: timeout, a: a, b: b}
-}
+func newIdleGuard() *idleGuard { return &idleGuard{last: time.Now()} }
 
-// ping records activity and pushes out both conns' deadlines. To avoid
-// per-read timer churn on busy tunnels, extensions are skipped while more
-// than half of the previous runway remains.
 func (g *idleGuard) ping() {
-	now := time.Now()
+	g.mu.Lock()
+	g.last = time.Now()
+	g.mu.Unlock()
+}
+
+func (g *idleGuard) remaining(timeout time.Duration) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if now.Add(g.timeout / 2).Before(g.deadline) {
-		return
-	}
-	g.deadline = now.Add(g.timeout)
-	deadline := g.deadline
-	// Serialize deadline installation so an older ping cannot overwrite a newer
-	// one. Bound writes too: both copy loops can block writing to silent peers.
-	_ = g.a.SetDeadline(deadline)
-	_ = g.b.SetDeadline(deadline)
+	return timeout - time.Since(g.last)
 }
 
 func writeFullyWithActivity(conn net.Conn, data []byte, guard *idleGuard) error {

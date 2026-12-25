@@ -2,7 +2,7 @@
 
 BINARY := bypasscore
 CONFIG ?= examples/config.example.json
-VERSION ?= 1.5.6
+VERSION ?= 1.5.7
 LDFLAGS ?= -X main.version=$(VERSION)
 
 build:

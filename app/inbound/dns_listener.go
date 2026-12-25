@@ -92,8 +92,8 @@ type DNSListener struct {
 	udp        *net.UDPConn
 	httpServer *http.Server
 
-	querySlots     chan struct{}
-	tcpSlots       chan struct{}
+	querySlots     *dnsSlots
+	tcpSlots       *dnsSlots
 	queryBytes     int
 	allowedClients []netip.Prefix
 	rateLimiter    *dnsRateLimiter
@@ -136,8 +136,8 @@ func (l *DNSListener) inboundTag() string {
 }
 
 type dnsRuntimePolicy struct {
-	querySlots     chan struct{}
-	tcpSlots       chan struct{}
+	querySlots     *dnsSlots
+	tcpSlots       *dnsSlots
 	queryBytes     int
 	allowedClients []netip.Prefix
 	rateLimiter    *dnsRateLimiter
@@ -172,7 +172,7 @@ func buildDNSRuntimePolicy(cfg *Config) (*dnsRuntimePolicy, error) {
 		return nil, err
 	}
 	return &dnsRuntimePolicy{
-		querySlots: make(chan struct{}, maxQueries), tcpSlots: make(chan struct{}, maxTCP), queryBytes: maxQueryBytes,
+		querySlots: &dnsSlots{limit: maxQueries}, tcpSlots: &dnsSlots{limit: maxTCP}, queryBytes: maxQueryBytes,
 		allowedClients: allowedClients, rateLimiter: rateLimiter, globalLimiter: globalLimiter, dnsRules: dnsRules, rawCache: rawCache,
 	}, nil
 }
@@ -185,7 +185,9 @@ func (l *DNSListener) currentPolicy() dnsRuntimePolicy {
 
 func (l *DNSListener) installPolicy(policy *dnsRuntimePolicy) {
 	l.policyMu.Lock()
-	l.querySlots, l.tcpSlots, l.queryBytes = policy.querySlots, policy.tcpSlots, policy.queryBytes
+	l.querySlots = l.querySlots.resize(policy.querySlots.limit)
+	l.tcpSlots = l.tcpSlots.resize(policy.tcpSlots.limit)
+	l.queryBytes = policy.queryBytes
 	l.allowedClients, l.rateLimiter, l.globalLimiter = policy.allowedClients, policy.rateLimiter, policy.globalLimiter
 	l.dnsRules, l.rawCache = policy.dnsRules, policy.rawCache
 	l.policyMu.Unlock()
@@ -419,7 +421,7 @@ func (l *DNSListener) closeResourcesLocked() {
 		_ = conn.Close()
 	}
 	for _, lease := range l.dohConns {
-		<-lease.slots
+		lease.slots.release()
 		commonmetrics.Add("bypasscore_dns_tcp_connections_active", -1, "inbound", lease.tag)
 	}
 	l.conns = nil
@@ -482,8 +484,7 @@ func (l *DNSListener) serveUDP() {
 			continue
 		}
 		commonmetrics.Inc("bypasscore_dns_queries_total", "inbound", l.inboundTag(), "transport", "udp")
-		select {
-		case policy.querySlots <- struct{}{}:
+		if policy.querySlots.acquire() {
 			// handleQuery does not retain the request past its return (the
 			// raw cache keys on a copied string and upstream raw lookups are
 			// synchronous), so the buffer is safe to recycle afterwards.
@@ -492,7 +493,7 @@ func (l *DNSListener) serveUDP() {
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
-				defer func() { <-querySlots }()
+				defer querySlots.release()
 				defer releaseDNSQueryBuf(bufPtr)
 				response, err := l.handleQuery(request, true)
 				if err != nil {
@@ -506,7 +507,7 @@ func (l *DNSListener) serveUDP() {
 					}
 				}
 			}()
-		default:
+		} else {
 			// Shed overload with an explicit SERVFAIL instead of allocating an
 			// unbounded number of goroutines or silently timing out the client.
 			response := errorResponse(buf[:n], dnsmessage.RCodeServerFailure)
@@ -553,10 +554,9 @@ func (l *DNSListener) acceptTCP() {
 			continue
 		}
 
-		select {
-		case policy.tcpSlots <- struct{}{}:
+		if policy.tcpSlots.acquire() {
 			if !l.trackConn(conn, true) {
-				<-policy.tcpSlots
+				policy.tcpSlots.release()
 				_ = conn.Close()
 				return
 			}
@@ -564,7 +564,7 @@ func (l *DNSListener) acceptTCP() {
 			inboundTag := l.inboundTag()
 			commonmetrics.Add("bypasscore_dns_tcp_connections_active", 1, "inbound", inboundTag)
 			go l.serveTCP(conn, policy.tcpSlots, inboundTag)
-		default:
+		} else {
 			_ = conn.Close()
 		}
 	}
@@ -584,9 +584,9 @@ func (l *DNSListener) trackConn(conn net.Conn, add bool) bool {
 	return true
 }
 
-func (l *DNSListener) serveTCP(conn net.Conn, tcpSlots chan struct{}, inboundTag string) {
+func (l *DNSListener) serveTCP(conn net.Conn, tcpSlots *dnsSlots, inboundTag string) {
 	defer l.wg.Done()
-	defer func() { <-tcpSlots }()
+	defer tcpSlots.release()
 	defer l.trackConn(conn, false)
 	defer conn.Close()
 	defer commonmetrics.Add("bypasscore_dns_tcp_connections_active", -1, "inbound", inboundTag)
@@ -597,7 +597,6 @@ func (l *DNSListener) serveTCP(conn net.Conn, tcpSlots chan struct{}, inboundTag
 
 	var length [2]byte
 	for {
-		policy := l.currentPolicy()
 		_ = conn.SetReadDeadline(time.Now().Add(dnsTCPIdleTimeout))
 		if _, err := io.ReadFull(conn, length[:]); err != nil {
 			if !goerrors.Is(err, io.EOF) && l.ctx.Err() == nil {
@@ -605,6 +604,10 @@ func (l *DNSListener) serveTCP(conn net.Conn, tcpSlots chan struct{}, inboundTag
 					errors.LogErrorInner(context.Background(), err, "DNS inbound TCP frame failed")
 				}
 			}
+			return
+		}
+		policy := l.currentPolicy()
+		if !clientAllowed(peerIP, policy.allowedClients) {
 			return
 		}
 		size := int(binary.BigEndian.Uint16(length[:]))
@@ -632,10 +635,9 @@ func (l *DNSListener) serveTCP(conn net.Conn, tcpSlots chan struct{}, inboundTag
 		}
 		commonmetrics.Inc("bypasscore_dns_queries_total", "inbound", l.inboundTag(), "transport", "tcp")
 
-		select {
-		case policy.querySlots <- struct{}{}:
+		if policy.querySlots.acquire() {
 			response, err := l.handleQuery(request, false)
-			<-policy.querySlots
+			policy.querySlots.release()
 			if err != nil {
 				errors.LogErrorInner(context.Background(), err, "DNS inbound TCP query failed")
 				return
@@ -652,9 +654,9 @@ func (l *DNSListener) serveTCP(conn net.Conn, tcpSlots chan struct{}, inboundTag
 			if err := writeAll(conn, response); err != nil {
 				return
 			}
-		case <-l.ctx.Done():
+		} else if l.ctx.Err() != nil {
 			return
-		default:
+		} else {
 			commonmetrics.Inc("bypasscore_dns_rejected_total", "inbound", l.inboundTag(), "reason", "busy", "transport", "tcp")
 			response := errorResponse(request, dnsmessage.RCodeServerFailure)
 			if len(response) == 0 || len(response) > maxDNSMessageSize {

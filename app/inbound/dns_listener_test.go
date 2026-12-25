@@ -590,7 +590,37 @@ func TestDNSListenerReloadAdoptsNewConfig(t *testing.T) {
 	if err := listener.Reload(next); err != nil {
 		t.Fatal(err)
 	}
-	if listener.cfg != next || listener.inboundTag() != "old" || cap(listener.currentPolicy().querySlots) != 7 {
+	if listener.cfg != next || listener.inboundTag() != "old" || listener.currentPolicy().querySlots.limit != 7 {
 		t.Fatal("DNS listener retained its initial configuration after reload")
 	}
+}
+
+func TestDNSReloadRetainsLeases(t *testing.T) {
+	cfg := &Config{Tag: "test", Type: "dns", Listen: "127.0.0.1", Port: 53, Network: "tcp", MaxConcurrentQueries: 1, MaxTCPConnections: 1}
+	l := NewDNS(cfg, &stubDNSClient{})
+	l.state = dnsListenerRunning
+	if err := l.Reload(cfg); err != nil {
+		t.Fatal(err)
+	}
+	old := l.currentPolicy()
+	if !old.querySlots.acquire() || !old.tcpSlots.acquire() {
+		t.Fatal("first admission failed")
+	}
+	for range 3 {
+		if err := l.Reload(cfg); err != nil {
+			t.Fatal(err)
+		}
+		p := l.currentPolicy()
+		if p.querySlots.acquire() || p.tcpSlots.acquire() {
+			t.Fatal("reload reset usage")
+		}
+	}
+	old.querySlots.release()
+	old.tcpSlots.release()
+	p := l.currentPolicy()
+	if !p.querySlots.acquire() || !p.tcpSlots.acquire() {
+		t.Fatal("leases not returned")
+	}
+	p.querySlots.release()
+	p.tcpSlots.release()
 }

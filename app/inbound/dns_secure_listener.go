@@ -35,7 +35,7 @@ func loadDNSServerTLSConfig(cfg *Config) (*tls.Config, error) {
 }
 
 type dohConnLease struct {
-	slots chan struct{}
+	slots *dnsSlots
 	tag   string
 }
 
@@ -87,20 +87,19 @@ func (l *DNSListener) handleDoHConnState(conn net.Conn, state http.ConnState) {
 	switch state {
 	case http.StateNew:
 		policy := l.currentPolicy()
-		select {
-		case policy.tcpSlots <- struct{}{}:
+		if policy.tcpSlots.acquire() {
 			lease := dohConnLease{slots: policy.tcpSlots, tag: l.inboundTag()}
 			l.connMu.Lock()
 			if l.dohConns == nil {
 				l.connMu.Unlock()
-				<-policy.tcpSlots
+				policy.tcpSlots.release()
 				_ = conn.Close()
 				return
 			}
 			l.dohConns[conn] = lease
 			l.connMu.Unlock()
 			commonmetrics.Add("bypasscore_dns_tcp_connections_active", 1, "inbound", lease.tag)
-		default:
+		} else {
 			_ = conn.Close()
 		}
 	case http.StateClosed, http.StateHijacked:
@@ -111,7 +110,7 @@ func (l *DNSListener) handleDoHConnState(conn net.Conn, state http.ConnState) {
 		}
 		l.connMu.Unlock()
 		if exists {
-			<-lease.slots
+			lease.slots.release()
 			commonmetrics.Add("bypasscore_dns_tcp_connections_active", -1, "inbound", lease.tag)
 		}
 	}
@@ -152,16 +151,15 @@ func (l *DNSListener) handleDoH(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	commonmetrics.Inc("bypasscore_dns_queries_total", "inbound", l.inboundTag(), "transport", "doh")
-	select {
-	case policy.querySlots <- struct{}{}:
-		defer func() { <-policy.querySlots }()
-	case <-l.ctx.Done():
+	if l.ctx.Err() != nil {
 		http.Error(writer, "shutting down", http.StatusServiceUnavailable)
 		return
-	default:
+	}
+	if !policy.querySlots.acquire() {
 		http.Error(writer, "busy", http.StatusServiceUnavailable)
 		return
 	}
+	defer policy.querySlots.release()
 	response, err := l.handleQueryContext(request.Context(), query, false)
 	if err != nil {
 		http.Error(writer, "DNS processing failed", http.StatusInternalServerError)

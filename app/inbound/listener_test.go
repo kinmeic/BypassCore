@@ -1,6 +1,8 @@
 package inbound
 
 import (
+	"net"
+	"net/netip"
 	"testing"
 
 	"github.com/eugene/bypasscore/app/dispatcher"
@@ -93,3 +95,45 @@ func TestHealthTrackerAggregatesTransportStates(t *testing.T) {
 type assertError string
 
 func (e assertError) Error() string { return string(e) }
+
+type admissionConn struct {
+	net.Conn
+	ip string
+}
+
+func (c *admissionConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP(c.ip)} }
+
+func TestProxyTCPAdmissionReload(t *testing.T) {
+	cfg := &Config{Tag: "test", Type: "socks", Port: 1081, MaxTCPConnections: 2}
+	l := New(cfg, new(dispatcher.Dispatcher))
+	l.state = listenerRunning
+	l.tcpSources = make(map[netip.Addr]int)
+	if err := l.Reload(cfg); err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := &admissionConn{ip: "192.0.2.1"}, &admissionConn{ip: "::ffff:192.0.2.1"}, &admissionConn{ip: "192.0.2.2"}
+	if l.admitTCP(a) != "" {
+		t.Fatal("first refused")
+	}
+	next := *cfg
+	next.MaxTCPConnectionsPerSource = 1
+	if err := l.Reload(&next); err != nil {
+		t.Fatal(err)
+	}
+	if l.admitTCP(b) != "source" || l.admitTCP(c) != "" || l.admitTCP(b) != "total" {
+		t.Fatal("limits not enforced")
+	}
+	l.releaseTCP(a)
+	if l.admitTCP(b) != "" {
+		t.Fatal("slot not returned")
+	}
+	l.releaseTCP(b)
+	l.releaseTCP(c)
+	if len(l.tcpSources)+len(l.activeConns) != 0 {
+		t.Fatal("leaked admission state")
+	}
+	next.MaxTCPConnectionsPerSource = 3
+	if err := l.Reload(&next); err == nil {
+		t.Fatal("bad limit accepted")
+	}
+}

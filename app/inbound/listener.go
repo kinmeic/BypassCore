@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/eugene/bypasscore/app/dispatcher"
 	"github.com/eugene/bypasscore/common/errors"
+	commonmetrics "github.com/eugene/bypasscore/common/metrics"
 	bcnet "github.com/eugene/bypasscore/common/net"
 	"github.com/eugene/bypasscore/common/session"
 	"github.com/eugene/bypasscore/transport"
@@ -32,6 +34,8 @@ type Listener struct {
 	// otherwise block wg.Wait() forever.
 	connMu      sync.Mutex
 	activeConns map[net.Conn]struct{}
+	tcpLimits   tcpAdmissionLimits
+	tcpSources  map[netip.Addr]int
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -124,6 +128,10 @@ func (l *Listener) PrepareReload(cfg *Config) (func() error, error) {
 			return nil, err
 		}
 	}
+	admission, err := proxyTCPLimits(cfg)
+	if err != nil {
+		return nil, err
+	}
 	tcpIdleTimeout, err := tcpIdleTimeoutFromConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -138,6 +146,9 @@ func (l *Listener) PrepareReload(cfg *Config) (func() error, error) {
 		if l.udpListener != nil {
 			l.udpListener.setLimits(limits)
 		}
+		l.connMu.Lock()
+		l.tcpLimits = admission
+		l.connMu.Unlock()
 		l.tcpIdleTimeout.Store(int64(tcpIdleTimeout))
 		l.cfg = cfg
 		return nil
@@ -250,9 +261,15 @@ func (l *Listener) startLocked() error {
 	if l.dispatcher == nil {
 		return errors.New("inbound: dispatcher is unavailable")
 	}
+	admission, err := proxyTCPLimits(l.cfg)
+	if err != nil {
+		return err
+	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.connMu.Lock()
 	l.activeConns = make(map[net.Conn]struct{})
+	l.tcpLimits = admission
+	l.tcpSources = make(map[netip.Addr]int)
 	l.connMu.Unlock()
 	typeCfg := normalizedInboundType(l.cfg.Type)
 	if typeCfg != "redirect" && typeCfg != "tproxy" && typeCfg != "socks" {
@@ -400,14 +417,14 @@ func (l *Listener) acceptLoop() {
 		// closes the race where Close could clear activeConns after Accept but
 		// before handleConn registered itself, leaving shutdown blocked on an
 		// untracked SOCKS handshake or transparent flow.
-		l.connMu.Lock()
-		if l.activeConns == nil {
-			l.connMu.Unlock()
+		if reason := l.admitTCP(conn); reason != "" {
 			_ = conn.Close()
-			return
+			if reason == "closed" {
+				return
+			}
+			commonmetrics.Inc("bypasscore_tcp_rejected_total", "inbound", l.inboundTag(), "reason", reason)
+			continue
 		}
-		l.activeConns[conn] = struct{}{}
-		l.connMu.Unlock()
 		l.wg.Add(1)
 		go l.handleConn(conn)
 	}
@@ -417,11 +434,7 @@ func (l *Listener) acceptLoop() {
 // connection's original destination, then dispatches it.
 func (l *Listener) handleConn(conn net.Conn) {
 	defer l.wg.Done()
-	defer func() {
-		l.connMu.Lock()
-		delete(l.activeConns, conn)
-		l.connMu.Unlock()
-	}()
+	defer l.releaseTCP(conn)
 
 	if l.inboundType == "socks" {
 		if err := l.handleSOCKS5Conn(conn); err != nil {

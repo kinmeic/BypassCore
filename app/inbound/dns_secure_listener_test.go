@@ -32,7 +32,7 @@ func testDoHListener() *DNSListener {
 		cfg:            &Config{Tag: "doh-test"},
 		client:         &stubDNSClient{ips: []bcnet.IP{{192, 0, 2, 1}}, ttl: 60},
 		ctx:            context.Background(),
-		querySlots:     make(chan struct{}, 2),
+		querySlots:     &dnsSlots{limit: 2},
 		queryBytes:     4096,
 		allowedClients: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 	}

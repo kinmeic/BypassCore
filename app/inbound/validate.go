@@ -34,6 +34,13 @@ func ValidateConfig(cfg *Config) error {
 	if !wantTCP && !wantUDP {
 		return errors.New("inbound network must enable TCP and/or UDP")
 	}
+	if typ == "socks" || typ == "redirect" || typ == "tproxy" {
+		if _, err := proxyTCPLimits(cfg); err != nil {
+			return err
+		}
+	} else if cfg.MaxTCPConnectionsPerSource != 0 {
+		return errors.New("maxTCPConnectionsPerSource only applies to proxy listeners")
+	}
 	switch typ {
 	case "dns", "dot", "doh":
 		if _, err := positiveLimit(cfg.MaxConcurrentQueries, defaultDNSMaxConcurrentQueries, "maxConcurrentQueries"); err != nil {

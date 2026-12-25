@@ -46,11 +46,13 @@ type Config struct {
 	UDPSniffWaitMs     int `json:"udpSniffWaitMs,omitempty"`
 	UDPSniffMaxPackets int `json:"udpSniffMaxPackets,omitempty"`
 	// MaxConcurrentQueries bounds in-flight DNS lookups. Zero uses 256.
-	// This field is used only by type=dns.
+	// Applies to DNS, DoT and DoH listeners.
 	MaxConcurrentQueries int `json:"maxConcurrentQueries,omitempty"`
-	// MaxTCPConnections bounds concurrently open DNS-over-TCP connections.
-	// Zero uses 128. This field is used only by type=dns.
+	// MaxTCPConnections defaults to 128 for DNS and 4096 for proxy listeners.
 	MaxTCPConnections int `json:"maxTCPConnections,omitempty"`
+	// MaxTCPConnectionsPerSource applies to SOCKS, redirect and TPROXY.
+	// Zero shares the listener-wide limit (including for local frontends).
+	MaxTCPConnectionsPerSource int `json:"maxTCPConnectionsPerSource,omitempty"`
 	// MaxQueryBytes bounds a single UDP or TCP DNS request before parsing.
 	// Zero uses 4096; valid explicit values are 512..65535.
 	MaxQueryBytes int `json:"maxQueryBytes,omitempty"`

@@ -84,6 +84,14 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device,
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
 	}
+	// Start smaller than gVisor's 1 MiB receive window for short flows.
+	// Keep receive autotuning and its full ceiling for sustained downloads.
+	recv := tcpip.TCPReceiveBufferSizeRangeOption{
+		Min: tcp.MinBufferSize, Default: 256 << 10, Max: tcp.MaxBufferSize,
+	}
+	if err := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recv); err != nil {
+		return nil, nil, fmt.Errorf("configure TCP receive buffer: %v", err)
+	}
 	dev.notifyHandle = dev.ep.AddNotify(dev)
 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {

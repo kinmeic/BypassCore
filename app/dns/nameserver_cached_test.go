@@ -238,10 +238,10 @@ func TestFindRecordsReturnsSnapshot(t *testing.T) {
 	cache := NewCacheController("test", false, false, 0)
 	defer cache.Close()
 	a := &IPRecord{IP: []bcnet.IP{{192, 0, 2, 1}}, Expire: time.Now().Add(-time.Second)}
-	cache.ips["example.test."] = &record{A: a}
+	cache.replaceLocked("example.test.", record{A: a}, true)
 
 	snapshot := cache.findRecords("example.test.")
-	cache.writeAndShrink([]string{"example.test."})
+	cache.CacheCleanup()
 	if snapshot == nil || snapshot.A != a {
 		t.Fatal("record snapshot was mutated by cache cleanup")
 	}
@@ -298,8 +298,8 @@ type slowOneFamilyServer struct {
 	release chan struct{}
 }
 
-func (s *slowOneFamilyServer) Name() string                       { return s.cache.name }
-func (s *slowOneFamilyServer) IsDisableCache() bool               { return s.cache.disableCache }
+func (s *slowOneFamilyServer) Name() string                         { return s.cache.name }
+func (s *slowOneFamilyServer) IsDisableCache() bool                 { return s.cache.disableCache }
 func (s *slowOneFamilyServer) getCacheController() *CacheController { return s.cache }
 func (s *slowOneFamilyServer) QueryIP(ctx context.Context, domain string, option dns_feature.IPOption) ([]bcnet.IP, uint32, error) {
 	return queryIP(ctx, s, domain, option)
@@ -356,5 +356,21 @@ func TestDualStackTimeoutPreservesSucceededFamily(t *testing.T) {
 				t.Fatalf("got ips=%v ttl=%d, want %s with ttl>=50", ips, ttl, tc.want)
 			}
 		})
+	}
+}
+
+func TestExpiredWaiterDoesNotStartExchange(t *testing.T) {
+	server := &countingIPv4OnlyServer{cache: NewCacheController("expired", false, false, 0)}
+	defer server.cache.Close()
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, _, err := queryIP(ctx, server, "expired.example.", dns_feature.IPOption{IPv4Enable: true})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	server.cache.inflightMu.Lock()
+	defer server.cache.inflightMu.Unlock()
+	if server.cache.inflight != nil {
+		t.Fatal("expired waiter initiated a fetch")
 	}
 }

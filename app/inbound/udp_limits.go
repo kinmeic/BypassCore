@@ -69,11 +69,10 @@ func udpResourceLimitsFromConfig(cfg *Config) (udpResourceLimits, error) {
 		limits.queuePackets = cfg.UDPSessionQueuePackets
 	}
 	if cfg.UDPSessionIdleTimeoutSeconds != 0 {
-		idle := time.Duration(cfg.UDPSessionIdleTimeoutSeconds) * time.Second
-		if idle < time.Second || idle > maximumUDPConfiguredIdleTimeout {
+		if cfg.UDPSessionIdleTimeoutSeconds < 1 || cfg.UDPSessionIdleTimeoutSeconds > int(maximumUDPConfiguredIdleTimeout/time.Second) {
 			return limits, fmt.Errorf("UDP tproxy: udpSessionIdleTimeoutSeconds must be between 1 and %d", int(maximumUDPConfiguredIdleTimeout/time.Second))
 		}
-		limits.idleTimeout = idle
+		limits.idleTimeout = time.Duration(cfg.UDPSessionIdleTimeoutSeconds) * time.Second
 	}
 	if cfg.UDPSniffWaitMs != 0 {
 		if cfg.UDPSniffWaitMs < 1 || cfg.UDPSniffWaitMs > 1000 {

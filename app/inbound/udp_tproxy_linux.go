@@ -251,13 +251,20 @@ func (l *udpTproxyListener) recvLoop() {
 		if !ok {
 			continue
 		}
+		// Reject oversized first packets before reserving a session. Use
+		// the same limit snapshot through enqueue, even across reloads.
+		limit := l.currentLimits().queueBytes
+		if int64(n) > limit {
+			commonmetrics.Inc("bypasscore_udp_dropped_total", "inbound", l.inboundTag(), "reason", "queue_bytes")
+			continue
+		}
 		s := l.getOrCreateSession(key, srcAddr, origDst)
 		if s == nil {
 			commonmetrics.Inc("bypasscore_udp_dropped_total", "inbound", l.inboundTag(), "reason", "session_limit")
 			errors.LogWarning(context.Background(), "UDP relay session limit reached, dropping packet")
 			continue
 		}
-		s.enqueue(buf[:n])
+		s.enqueue(buf[:n], limit)
 	}
 }
 
@@ -344,11 +351,11 @@ func retrieveOriginalDst(oob []byte) bcnet.Destination {
 	return bcnet.Destination{}
 }
 
-func (s *udpSession) enqueue(data []byte) {
+func (s *udpSession) enqueue(data []byte, limit int64) {
 	size := int64(len(data))
 	for {
 		queued := s.queuedBytes.Load()
-		if queued+size > s.listener.currentLimits().queueBytes {
+		if queued+size > limit {
 			commonmetrics.Inc("bypasscore_udp_dropped_total", "inbound", s.inboundTag, "reason", "queue_bytes")
 			errors.LogWarning(context.Background(), "UDP relay byte queue full for ", s.key, ", dropping packet")
 			return
@@ -369,16 +376,15 @@ func (s *udpSession) enqueue(data []byte) {
 	}
 }
 
-type udpReadResult struct {
-	data []byte
-	err  error
-}
-
-// run serializes dialing, packet writes and return delivery for one flow. This
-// removes the per-packet goroutine/data race and gives the session an idle TTL.
 func (s *udpSession) run() {
 	defer s.listener.wg.Done()
-	defer s.close()
+	var readerDone chan struct{}
+	defer func() {
+		s.close() // unblock reads and writes before joining the reader
+		if readerDone != nil {
+			<-readerDone
+		}
+	}()
 
 	// Route using the first datagram. QUIC CRYPTO data can cross Initial
 	// packets; collect only when the sniffer explicitly requests more data and
@@ -439,49 +445,35 @@ collectLoop:
 	if !s.setResources(conn, replyConn) {
 		return
 	}
+	idle := newUDPIdleTimer(s.listener.currentLimits().idleTimeout, s.close)
+	defer idle.stop()
+	activity := func() { idle.touch(s.listener.currentLimits().idleTimeout) }
 	for _, packet := range pending {
 		if _, err := conn.Write(packet); err != nil {
 			errors.LogErrorInner(context.Background(), err, "UDP relay: initial write to outbound failed")
 			return
 		}
+		activity()
 	}
 
-	reads := make(chan udpReadResult, 1)
-	go s.readUDPResponses(conn, reads)
-	limits = s.listener.currentLimits()
-	timer := time.NewTimer(limits.idleTimeout)
-	defer timer.Stop()
-	resetTimer := func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
+	readerDone = make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer s.close()
+		if err := relayUDPReplies(conn, replyConn, s.clientAddr, activity); err != nil && s.ctx.Err() == nil {
+			errors.LogDebugInner(s.ctx, err, "UDP relay: response forwarding stopped")
 		}
-		limits = s.listener.currentLimits()
-		timer.Reset(limits.idleTimeout)
-	}
+	}()
 
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-timer.C:
-			return
 		case packet := <-s.packets:
 			s.queuedBytes.Add(-int64(len(packet)))
-			resetTimer()
+			activity()
 			if _, err := conn.Write(packet); err != nil {
 				errors.LogErrorInner(context.Background(), err, "UDP relay: write to outbound failed")
-				return
-			}
-		case result := <-reads:
-			if result.err != nil {
-				return
-			}
-			resetTimer()
-			if _, err := replyConn.WriteTo(result.data, s.clientAddr); err != nil {
-				errors.LogErrorInner(context.Background(), err, "UDP return: transparent write back failed")
 				return
 			}
 		}
@@ -521,25 +513,6 @@ func (s *udpSession) setResources(conn net.Conn, reply net.PacketConn) bool {
 		s.outbound = conn
 		s.replyConn = reply
 		return true
-	}
-}
-
-func (s *udpSession) readUDPResponses(conn net.Conn, out chan<- udpReadResult) {
-	buf := make([]byte, 65535)
-	for {
-		n, err := conn.Read(buf)
-		result := udpReadResult{err: err}
-		if n > 0 {
-			result.data = append([]byte(nil), buf[:n]...)
-		}
-		select {
-		case out <- result:
-		case <-s.ctx.Done():
-			return
-		}
-		if err != nil {
-			return
-		}
 	}
 }
 

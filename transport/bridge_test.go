@@ -1,10 +1,12 @@
 package transport
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -281,5 +283,127 @@ func TestBridgeIdleTimeoutUnblocksWritesInBothDirections(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("bridge retained two blocked writes beyond the idle timeout")
+	}
+}
+
+type benchmarkConn struct {
+	net.Conn
+	remaining int
+}
+
+func (c *benchmarkConn) SetDeadline(time.Time) error { return nil }
+func (c *benchmarkConn) Read(p []byte) (int, error) {
+	n := min(c.remaining, len(p))
+	c.remaining -= n
+	if c.remaining == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+func (c *benchmarkConn) Write(p []byte) (int, error) { return len(p), nil }
+
+func BenchmarkBridgeCopy(b *testing.B) {
+	for name, size := range map[string]int{"short": 1024, "stream": 1 << 20} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				src, dst := new(benchmarkConn), new(benchmarkConn)
+				for pb.Next() {
+					src.remaining = size
+					if err := copyWithIdleTimeout(dst, src, newIdleGuard()); err != io.EOF {
+						b.Error(err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestBridgeBufferGrowth(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Minute} {
+		a, src := net.Pipe()
+		dst, b := net.Pipe()
+		payload := bytes.Repeat([]byte("0123456789abcdef"), 8193)
+		done := make(chan error, 1)
+		go func() {
+			var guard *idleGuard
+			if timeout > 0 {
+				guard = newIdleGuard()
+			}
+			done <- copyWithIdleTimeout(dst, src, guard)
+			dst.Close()
+			src.Close()
+		}()
+		go func() { defer a.Close(); _, _ = a.Write(payload) }()
+		_ = b.SetReadDeadline(time.Now().Add(3 * time.Second))
+		data, err := io.ReadAll(b)
+		b.Close()
+		if err != nil || !bytes.Equal(data, payload) {
+			t.Fatalf("received %d bytes, err=%v", len(data), err)
+		}
+		if err := <-done; err != io.EOF {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBridgeFullIdleInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, client := net.Pipe()
+		b, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		done := make(chan error, 1)
+		go func() { done <- Bridge(a, b) }()
+		synctest.Wait()
+		time.Sleep(149 * time.Second)
+		go client.Write([]byte{1})
+		var p [1]byte
+		if _, err := server.Read(p[:]); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		last := time.Now()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if got := time.Since(last); got != DefaultConnIdleTimeout {
+			t.Fatalf("idle duration %v", got)
+		}
+	})
+}
+
+type halfClosedReader struct{ net.Conn }
+
+func (halfClosedReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+func TestBridgeActiveDrain(t *testing.T) {
+	for _, timeout := range []time.Duration{0, 10 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			a, client := net.Pipe()
+			b, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			done := make(chan error, 1)
+			go func() { done <- BridgeWithIdleTimeout(halfClosedReader{a}, b, timeout) }()
+			synctest.Wait()
+			reader := make(chan int64, 1)
+			go func() { n, _ := io.Copy(io.Discard, client); reader <- n }()
+			for range 60 {
+				time.Sleep(time.Second)
+				if _, err := server.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server.Close()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			a.Close()
+			b.Close()
+			if n := <-reader; n != 60 {
+				t.Fatalf("received %d bytes", n)
+			}
+		})
 	}
 }

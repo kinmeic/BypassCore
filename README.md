@@ -135,6 +135,18 @@ connections a fronting Caddy keeps pooled against the upstream instead of
 letting them accumulate. The setting also applies to `redirect` and `tproxy`
 TCP inbounds and can be changed by SIGHUP reload.
 
+After a half-close, the reverse stream can continue while it makes progress.
+With regular idle eviction disabled, a half-closed tunnel still closes after
+30 consecutive seconds of inactivity.
+
+Each SOCKS, redirect or TPROXY listener accepts up to `maxTCPConnections`
+TCP connections (default 4096), including handshakes. Set
+`maxTCPConnectionsPerSource` to apply a per-IP limit. Zero, the default,
+shares the total budget. Clients behind one frontend share its source IP.
+Lowering limits on reload preserves established connections and blocks new
+admissions until usage drops below the limit. Monitor rejections with
+`bypasscore_tcp_rejected_total`.
+
 ### Rule-selected remote Caddy HTTPS outbound
 
 HTTPS CONNECT is a normal tagged outbound, not a global upstream. The ingress
@@ -398,6 +410,16 @@ TCP sniffing is bounded by `sniffingTimeoutMs` (default 500) and
 `sniffingMaxBytes` (default 32768). QUIC/UDP sniffing is bounded by
 `udpSniffWaitMs` (default 25) and `udpSniffMaxPackets` (default 4).
 
+DNS, DoT and DoH listeners retain active query and connection leases across
+reloads (defaults 256 and 128 respectively). Each caching upstream holds up
+to 16,384 domain entries with an estimated 16 MiB storage budget. Crossing
+either limit evicts the least recently updated entries. The raw message
+cache has a separate budget.
+
+Native direct UDP sockets release reply buffers while waiting for data.
+Protocol wrappers such as SOCKS and WireGuard use their own read paths.
+Allow about 64 KiB per active relay for the reply buffer on those paths.
+
 ## Operations and observability
 
 Set `metrics` to expose Prometheus metrics and health status. Loopback is the
@@ -503,4 +525,15 @@ session/FD/RSS resource limits. On a Linux host, run:
 sudo integration/netns/run.sh
 go test -c -o /tmp/bypasscore-dnsnftset.test ./app/dnsnftset
 sudo env BYPASSCORE_NFTSET_INTEGRATION=1 /tmp/bypasscore-dnsnftset.test -test.run '^TestKernelNFTSetWriter$' -test.v
+```
+
+## Relay soak test and allocation benchmarks
+
+The soak test repeatedly opens in-memory tunnels and checks both directions,
+shutdown and heap usage. Adjust concurrency and duration as needed.
+The benchmarks measure local processing with simulated connections.
+
+```sh
+BYPASSCORE_SOAK=30m BYPASSCORE_WORKERS=256 go test ./transport -run '^TestBridgeSoak$' -v -count=1 -timeout=35m
+go test ./transport ./app/dns -run '^$' -bench 'Benchmark(BridgeCopy|RawDNS)' -benchmem -count=3
 ```
